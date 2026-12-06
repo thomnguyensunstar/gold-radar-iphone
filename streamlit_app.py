@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 import yfinance as yf
@@ -16,7 +17,6 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Tối ưu giao diện tối & kích thước chạm cho màn hình iPhone */
     .stApp {
         background-color: #0b0f19;
         color: #f1f5f9;
@@ -26,44 +26,51 @@ st.markdown(
         padding-bottom: 3rem;
         padding-left: 1rem;
         padding-right: 1rem;
-        max-width: 520px;
+        max-width: 540px;
     }
     .gold-card {
         background: linear-gradient(145deg, #131b2e, #1a243b);
         border: 1px solid #2a3756;
         border-radius: 16px;
-        padding: 16px;
-        margin-bottom: 14px;
+        padding: 15px;
+        margin-bottom: 12px;
         box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+    }
+    .candle-box {
+        background-color: #111827;
+        border: 1px solid #26324d;
+        border-radius: 12px;
+        padding: 12px;
+        margin-bottom: 10px;
     }
     .badge-bull {
         background-color: rgba(16, 185, 129, 0.18);
         color: #34d399;
         border: 1px solid #10b981;
-        padding: 4px 10px;
+        padding: 3px 10px;
         border-radius: 999px;
         font-weight: 700;
-        font-size: 0.82rem;
+        font-size: 0.78rem;
         display: inline-block;
     }
     .badge-bear {
         background-color: rgba(239, 68, 68, 0.18);
         color: #f87171;
         border: 1px solid #ef4444;
-        padding: 4px 10px;
+        padding: 3px 10px;
         border-radius: 999px;
         font-weight: 700;
-        font-size: 0.82rem;
+        font-size: 0.78rem;
         display: inline-block;
     }
     .badge-neutral {
         background-color: rgba(245, 158, 11, 0.18);
         color: #fbbf24;
         border: 1px solid #f59e0b;
-        padding: 4px 10px;
+        padding: 3px 10px;
         border-radius: 999px;
         font-weight: 700;
-        font-size: 0.82rem;
+        font-size: 0.78rem;
         display: inline-block;
     }
     .news-item {
@@ -95,13 +102,9 @@ GOLD_KEY_KEYWORDS = [
 ]
 
 
-# ==================== HÀM TẢI DỮ LIỆU & PHÂN TÍCH ====================
+# ==================== HÀM TẢI DỮ LIỆU & CHỈ BÁO ====================
 @st.cache_data(ttl=120)
 def load_gold_candles(interval: str, period: str) -> pd.DataFrame:
-    """
-    Lấy dữ liệu vàng quốc tế qua Yahoo Finance (GC=F / XAUUSD=X).
-    Ưu tiên XAUUSD=X (Spot Gold), dự phòng GC=F (Gold Futures) nếu thiếu nến.
-    """
     for ticker in ["XAUUSD=X", "GC=F"]:
         try:
             df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True)
@@ -109,7 +112,6 @@ def load_gold_candles(interval: str, period: str) -> pd.DataFrame:
                 if isinstance(df.columns, pd.MultiIndex):
                     df.columns = df.columns.get_level_values(0)
                 df = df.dropna().copy()
-                df.attrs["ticker"] = ticker
                 return df
         except Exception:
             continue
@@ -152,6 +154,131 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def analyze_candlestick_patterns(df: pd.DataFrame, max_signals: int = 5) -> list[dict]:
+    if df.empty or len(df) < 5:
+        return []
+
+    signals = []
+    start_idx = max(1, len(df) - 18)
+
+    for i in range(start_idx, len(df)):
+        row = df.iloc[i]
+        prev = df.iloc[i - 1]
+
+        o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+        po, ph, pl, pc = float(prev["Open"]), float(prev["High"]), float(prev["Low"]), float(prev["Close"])
+
+        rng = max(h - l, 1e-6)
+        body = abs(c - o)
+        upper_wick = h - max(o, c)
+        lower_wick = min(o, c) - l
+        body_ratio = body / rng
+
+        t_str = (
+            row.name.tz_convert(VN_TZ).strftime("%d/%m %H:%M")
+            if hasattr(row.name, "tz_convert")
+            else str(row.name)[:16]
+        )
+
+        if pc < po and c > o and c >= po and o <= pc and body_ratio >= 0.45:
+            signals.append({
+                "time": t_str,
+                "name": "Bullish Engulfing (Nhấn chìm tăng)",
+                "direction": "BULLISH",
+                "badge": "badge-bull",
+                "note": "Phe mua lấn át nến giảm trước đó; có giá trị tham khảo hơn khi gần vùng hỗ trợ.",
+            })
+        elif pc > po and c < o and c <= po and o >= pc and body_ratio >= 0.45:
+            signals.append({
+                "time": t_str,
+                "name": "Bearish Engulfing (Nhấn chìm giảm)",
+                "direction": "BEARISH",
+                "badge": "badge-bear",
+                "note": "Áp lực bán lấn át nhịp tăng trước; lưu ý rủi ro đảo chiều giảm khi gần kháng cự.",
+            })
+        elif lower_wick >= body * 2.2 and upper_wick <= body * 0.6 and body_ratio <= 0.38:
+            signals.append({
+                "time": t_str,
+                "name": "Hammer (Nến Búa đảo chiều tăng)",
+                "direction": "BULLISH",
+                "badge": "badge-bull",
+                "note": "Lực cầu kéo giá đóng cửa lên cao sau nhịp ép xuống; chờ thêm xác nhận.",
+            })
+        elif upper_wick >= body * 2.2 and lower_wick <= body * 0.6 and body_ratio <= 0.38:
+            signals.append({
+                "time": t_str,
+                "name": "Shooting Star (Sao băng)",
+                "direction": "BEARISH",
+                "badge": "badge-bear",
+                "note": "Giá bị bán ngược từ vùng cao; dễ có nhịp điều chỉnh ngắn hạn.",
+            })
+        elif body_ratio <= 0.12 and rng > 0:
+            signals.append({
+                "time": t_str,
+                "name": "Doji (Nến lưỡng lự)",
+                "direction": "NEUTRAL",
+                "badge": "badge-neutral",
+                "note": "Cung - cầu tạm cân bằng; chú ý nhịp phá vỡ biên độ sắp tới.",
+            })
+
+    return signals[-max_signals:][::-1]
+
+
+def build_candlestick_figure(df: pd.DataFrame, title: str, bars: int = 70) -> go.Figure:
+    sub = df.tail(bars).copy()
+    x_vals = sub.index.tz_convert(VN_TZ) if hasattr(sub.index, "tz_convert") else sub.index
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Candlestick(
+            x=x_vals,
+            open=sub["Open"],
+            high=sub["High"],
+            low=sub["Low"],
+            close=sub["Close"],
+            name="XAUUSD",
+            increasing_line_color="#10b981",
+            increasing_fillcolor="#10b981",
+            decreasing_line_color="#ef4444",
+            decreasing_fillcolor="#ef4444",
+        )
+    )
+    if "EMA20" in sub.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub["EMA20"],
+                mode="lines",
+                name="EMA20",
+                line=dict(color="#38bdf8", width=1.6),
+            )
+        )
+    if "EMA50" in sub.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=sub["EMA50"],
+                mode="lines",
+                name="EMA50",
+                line=dict(color="#f59e0b", width=1.6),
+            )
+        )
+
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14, color="#f8fafc")),
+        paper_bgcolor="#0b0f19",
+        plot_bgcolor="#111827",
+        font=dict(color="#cbd5e1", size=11),
+        height=320,
+        margin=dict(l=6, r=6, t=36, b=10),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+    )
+    fig.update_xaxes(gridcolor="#1e293b", showline=False)
+    fig.update_yaxes(gridcolor="#1e293b", side="right")
+    return fig
+
+
 def evaluate_timeframe(df: pd.DataFrame, tf_label: str) -> dict | None:
     if df.empty or len(df) < 35:
         return None
@@ -180,20 +307,15 @@ def evaluate_timeframe(df: pd.DataFrame, tf_label: str) -> dict | None:
         score -= 1
 
     if score >= 3:
-        bias = "TĂNG MẠNH"
-        badge = "badge-bull"
+        bias, badge = "TĂNG MẠNH", "badge-bull"
     elif score in (1, 2):
-        bias = "NGHIÊNG TĂNG"
-        badge = "badge-bull"
+        bias, badge = "NGHIÊNG TĂNG", "badge-bull"
     elif score <= -3:
-        bias = "GIẢM MẠNH"
-        badge = "badge-bear"
+        bias, badge = "GIẢM MẠNH", "badge-bear"
     elif score in (-1, -2):
-        bias = "NGHIÊNG GIẢM"
-        badge = "badge-bear"
+        bias, badge = "NGHIÊNG GIẢM", "badge-bear"
     else:
-        bias = "SIDEWAY"
-        badge = "badge-neutral"
+        bias, badge = "SIDEWAY", "badge-neutral"
 
     lookback = min(20, len(df))
     resistance = float(df["High"].iloc[-lookback:].max())
@@ -275,219 +397,3 @@ def fetch_gold_news() -> list[dict]:
 
                 try:
                     ev_time = datetime.fromisoformat(date_str)
-                    if ev_time.tzinfo is None:
-                        ev_time = ev_time.replace(tzinfo=timezone.utc)
-                    else:
-                        ev_time = ev_time.astimezone(timezone.utc)
-                except Exception:
-                    continue
-
-                if ev_time < now_utc - timedelta(hours=6) or ev_time > now_utc + timedelta(days=7):
-                    continue
-
-                uid = f"{title}_{ev_time.isoformat()}"
-                if uid in seen:
-                    continue
-                seen.add(uid)
-
-                forecast = item.get("forecast", "")
-                previous = item.get("previous", "")
-                actual = item.get("actual", "")
-                tag, desc = predict_gold_impact(title, forecast, previous)
-
-                events.append({
-                    "title": title,
-                    "impact": impact,
-                    "time_utc": ev_time,
-                    "forecast": forecast,
-                    "previous": previous,
-                    "actual": actual,
-                    "tag": tag,
-                    "desc": desc,
-                })
-        except Exception:
-            continue
-
-    events.sort(key=lambda x: x["time_utc"])
-    return events
-
-
-# ==================== GIAO DIỆN CHÍNH TRÊN IPHONE ====================
-now_vn = datetime.now(VN_TZ)
-col_title, col_btn = st.columns([3, 1])
-with col_title:
-    st.markdown("### 🪙 Gold Radar `XAUUSD`")
-    st.markdown(f"<div class='small-muted'>Cập nhật: {now_vn.strftime('%H:%M • %d/%m/%Y')} (Giờ VN)</div>", unsafe_allow_html=True)
-with col_btn:
-    if st.button("🔄 Làm mới", use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
-
-# Tải dữ liệu 3 khung thời gian
-df_d1 = load_gold_candles("1d", "1y")
-df_h4 = load_gold_candles("1h", "60d")
-if not df_h4.empty:
-    # Gộp nến 1h thành 4h chuẩn
-    df_h4_resampled = (
-        df_h4.resample("4h")
-        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
-        .dropna()
-    )
-else:
-    df_h4_resampled = pd.DataFrame()
-df_h1 = load_gold_candles("1h", "14d")
-
-res_d1 = evaluate_timeframe(df_d1, "D1 (Ngày)")
-res_h4 = evaluate_timeframe(df_h4_resampled, "H4 (4 Giờ)")
-res_h1 = evaluate_timeframe(df_h1, "H1 (1 Giờ)")
-
-# 1. THẺ GIÁ VÀNG & XU HƯỚNG TỔNG HỢP
-if res_d1:
-    prev_close = float(df_d1["Close"].iloc[-2]) if len(df_d1) >= 2 else res_d1["price"]
-    change_usd = res_d1["price"] - prev_close
-    change_pct = (change_usd / prev_close) * 100 if prev_close else 0.0
-
-    total_score = 0
-    for item, w in [(res_d1, 2), (res_h4, 2), (res_h1, 1)]:
-        if item:
-            total_score += item["score"] * w
-
-    if total_score >= 6:
-        overall_text = "XU HƯỚNG TĂNG CHỦ ĐẠO"
-        overall_sub = "Ưu tiên canh Buy tại các nhịp hồi về vùng hỗ trợ / EMA20."
-        overall_badge = "badge-bull"
-    elif total_score >= 2:
-        overall_text = "NGHIÊNG TĂNG / HỒI PHỤC"
-        overall_sub = "Có thể canh Buy ngắn hạn, chú ý chốt lời gần vùng kháng cự."
-        overall_badge = "badge-bull"
-    elif total_score <= -6:
-        overall_text = "XU HƯỚNG GIẢM CHỦ ĐẠO"
-        overall_sub = "Ưu tiên canh Sell khi giá hồi lên kháng cự / EMA20."
-        overall_badge = "badge-bear"
-    elif total_score <= -2:
-        overall_text = "NGHIÊNG GIẢM / SUY YẾU"
-        overall_sub = "Thận trọng với các lệnh Buy bắt đáy khi chưa có xác nhận."
-        overall_badge = "badge-bear"
-    else:
-        overall_text = "SIDEWAY / TÍCH LŨY BIÊN ĐỘ"
-        overall_sub = "Giao dịch trong biên Hỗ trợ - Kháng cự, giảm khối lượng lot."
-        overall_badge = "badge-neutral"
-
-    color_delta = "#34d399" if change_usd >= 0 else "#f87171"
-    sign = "+" if change_usd >= 0 else ""
-
-    st.markdown(
-        f"""
-        <div class="gold-card">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <span class="small-muted">GIÁ VÀNG THAM CHIẾU (USD/OZ)</span>
-                <span class="{overall_badge}">Điểm xu hướng: {total_score}/20</span>
-            </div>
-            <div style="font-size:2.1rem; font-weight:800; margin:6px 0; color:#fbbf24;">
-                ${res_d1['price']:,.2f}
-                <span style="font-size:1rem; color:{color_delta}; font-weight:600;">
-                    ({sign}{change_usd:.2f} | {sign}{change_pct:.2f}%)
-                </span>
-            </div>
-            <div style="font-weight:700; font-size:1.02rem; margin-bottom:4px;">{overall_text}</div>
-            <div class="small-muted">{overall_sub}</div>
-            <hr style="border-color:#2a3756; margin:12px 0;">
-            <div style="display:flex; justify-content:space-between; font-size:0.88rem;">
-                <div>🟢 Hỗ trợ D1: <b>${res_d1['support']:,.2f}</b></div>
-                <div>🔴 Kháng cự D1: <b>${res_d1['resistance']:,.2f}</b></div>
-            </div>
-            <div class="small-muted" style="margin-top:6px;">
-                Biên độ biến động ngày (ATR14): <b>~${res_d1['atr']:.2f}/ngày</b> • Lệch nhẹ ~$0.5–$2 so với Exness.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-# 2. CÁC TAB ĐIỀU HƯỚNG GỌN TRÊN IPHONE
-tab_trend, tab_news, tab_alert = st.tabs(["📊 Xu hướng", "📰 Tin & Dự báo", "🔔 Cảnh báo giá"])
-
-with tab_trend:
-    for item in [res_d1, res_h4, res_h1]:
-        if not item:
-            continue
-        st.markdown(
-            f"""
-            <div class="gold-card" style="padding:13px;">
-                <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <b style="font-size:1rem;">Khung {item['tf']}</b>
-                    <span class="{item['badge']}">{item['bias']}</span>
-                </div>
-                <div style="margin-top:8px; font-size:0.86rem; color:#cbd5e1;">
-                    RSI(14): <b>{item['rsi']:.1f}</b> &nbsp;|&nbsp;
-                    ADX(14): <b>{item['adx']:.1f}</b> ({'Sóng rõ' if item['adx'] >= 25 else 'Đi ngang'})
-                </div>
-                <div class="small-muted" style="margin-top:4px;">
-                    EMA20: ${item['ema20']:,.1f} • EMA50: ${item['ema50']:,.1f} • EMA200: ${item['ema200']:,.1f}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    if res_h1 and not res_h1["df"].empty:
-        st.caption("Biểu đồ giá & EMA20 / EMA50 (Khung H1 - 7 ngày gần nhất)")
-        chart_df = res_h1["df"][["Close", "EMA20", "EMA50"]].tail(120)
-        st.line_chart(chart_df, height=240)
-
-with tab_news:
-    events = fetch_gold_news()
-    if not events:
-        st.info("Hiện chưa có tin USD trọng yếu nào trong lịch sắp tới.")
-    else:
-        for ev in events[:12]:
-            vn_ev_time = ev["time_utc"].astimezone(VN_TZ)
-            mins_diff = (ev["time_utc"] - datetime.now(timezone.utc)).total_seconds() / 60
-            countdown = (
-                f"⏳ Còn {int(mins_diff // 60)}g {int(mins_diff % 60)}p"
-                if mins_diff > 0
-                else "✅ Đã công bố"
-            )
-            st.markdown(
-                f"""
-                <div class="news-item">
-                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; color:#fbbf24;">
-                        <span><b>{vn_ev_time.strftime('%d/%m • %H:%M')}</b> (VN)</span>
-                        <span>{countdown}</span>
-                    </div>
-                    <div style="font-weight:700; font-size:0.96rem; margin:4px 0;">
-                        [{ev['impact']}] {ev['title']}
-                    </div>
-                    <div class="small-muted">
-                        Forecast: <b>{ev['forecast'] or '-'}</b> &nbsp;|&nbsp;
-                        Previous: <b>{ev['previous'] or '-'}</b> &nbsp;|&nbsp;
-                        Actual: <b>{ev['actual'] or 'Chờ'}</b>
-                    </div>
-                    <div style="margin-top:6px; font-size:0.85rem; color:#e2e8f0;">
-                        <b>Kịch bản ({ev['tag']}):</b> {ev['desc']}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-with tab_alert:
-    st.markdown("#### Kiểm tra mốc giá mục tiêu trên Exness")
-    st.caption("Nhập các mốc kháng cự / hỗ trợ bạn đang theo dõi để kiểm tra trạng thái chạm vùng giá:")
-
-    default_above = round(res_d1["resistance"], 1) if res_d1 else 3800.0
-    default_below = round(res_d1["support"], 1) if res_d1 else 3630.0
-
-    target_up = st.number_input("Mốc cảnh báo TĂNG vượt trên ($)", value=float(default_above), step=5.0)
-    target_down = st.number_input("Mốc cảnh báo GIẢM thủng dưới ($)", value=float(default_below), step=5.0)
-
-    if res_d1:
-        curr = res_d1["price"]
-        if curr >= target_up:
-            st.error(f"🚨 GIÁ ĐÃ VƯỢT MỐC TRÊN ${target_up:,.2f} (Hiện tại: ${curr:,.2f}) — Kiểm tra spread trên Exness trước khi vào lệnh!")
-        elif curr <= target_down:
-            st.error(f"🚨 GIÁ ĐÃ THỦNG MỐC DƯỚI ${target_down:,.2f} (Hiện tại: ${curr:,.2f}) — Cảnh giác áp lực bán mạnh!")
-        else:
-            st.success(
-                f"✅ Giá (${curr:,.2f}) đang nằm trong vùng an toàn giữa ${target_down:,.2f} và ${target_up:,.2f}."
-            )
