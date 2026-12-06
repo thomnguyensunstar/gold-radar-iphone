@@ -6,7 +6,6 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-# ==================== CẤU HÌNH TRANG & GIAO DIỆN MOBILE ====================
 st.set_page_config(
     page_title="Gold Radar XAUUSD",
     page_icon="🪙",
@@ -102,7 +101,6 @@ GOLD_KEY_KEYWORDS = [
 ]
 
 
-# ==================== HÀM TẢI DỮ LIỆU & CHỈ BÁO ====================
 @st.cache_data(ttl=120)
 def load_gold_candles(interval: str, period: str) -> pd.DataFrame:
     for ticker in ["XAUUSD=X", "GC=F"]:
@@ -383,3 +381,295 @@ def fetch_gold_news() -> list[dict]:
             resp = requests.get(url, timeout=10)
             if resp.status_code != 200:
                 continue
+            for item in resp.json():
+                if item.get("country") != "USD":
+                    continue
+                impact = item.get("impact", "")
+                title = item.get("title", "")
+                date_str = item.get("date", "")
+
+                is_high = impact == "High"
+                is_key = any(k.lower() in title.lower() for k in GOLD_KEY_KEYWORDS)
+                if not (is_high or is_key):
+                    continue
+
+                try:
+                    ev_time = datetime.fromisoformat(date_str)
+                    if ev_time.tzinfo is None:
+                        ev_time = ev_time.replace(tzinfo=timezone.utc)
+                    else:
+                        ev_time = ev_time.astimezone(timezone.utc)
+                except Exception:
+                    continue
+
+                if ev_time < now_utc - timedelta(hours=6) or ev_time > now_utc + timedelta(days=7):
+                    continue
+
+                uid = f"{title}_{ev_time.isoformat()}"
+                if uid in seen:
+                    continue
+                seen.add(uid)
+
+                forecast = item.get("forecast", "")
+                previous = item.get("previous", "")
+                actual = item.get("actual", "")
+                tag, desc = predict_gold_impact(title, forecast, previous)
+
+                events.append({
+                    "title": title,
+                    "impact": impact,
+                    "time_utc": ev_time,
+                    "forecast": forecast,
+                    "previous": previous,
+                    "actual": actual,
+                    "tag": tag,
+                    "desc": desc,
+                })
+        except Exception:
+            continue
+
+    events.sort(key=lambda x: x["time_utc"])
+    return events
+
+
+now_vn = datetime.now(VN_TZ)
+col_title, col_btn = st.columns([3, 1])
+with col_title:
+    st.markdown("### 🪙 Gold Radar `XAUUSD`")
+    st.markdown(f"<div class='small-muted'>Cập nhật: {now_vn.strftime('%H:%M • %d/%m/%Y')} (Giờ VN)</div>", unsafe_allow_html=True)
+with col_btn:
+    if st.button("🔄 Làm mới", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+df_d1 = load_gold_candles("1d", "1y")
+df_h1_base = load_gold_candles("1h", "60d")
+if not df_h1_base.empty:
+    df_h4_resampled = (
+        df_h1_base.resample("4h")
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+        .dropna()
+    )
+else:
+    df_h4_resampled = pd.DataFrame()
+df_h1 = load_gold_candles("1h", "14d")
+
+res_d1 = evaluate_timeframe(df_d1, "D1 (Ngày)")
+res_h4 = evaluate_timeframe(df_h4_resampled, "H4 (4 Giờ)")
+res_h1 = evaluate_timeframe(df_h1, "H1 (1 Giờ)")
+
+if res_d1:
+    prev_close = float(df_d1["Close"].iloc[-2]) if len(df_d1) >= 2 else res_d1["price"]
+    change_usd = res_d1["price"] - prev_close
+    change_pct = (change_usd / prev_close) * 100 if prev_close else 0.0
+
+    total_score = sum(item["score"] * w for item, w in [(res_d1, 2), (res_h4, 2), (res_h1, 1)] if item)
+
+    if total_score >= 6:
+        overall_text, overall_sub, overall_badge = (
+            "XU HƯỚNG TĂNG CHỦ ĐẠO",
+            "Ưu tiên canh Buy tại các nhịp hồi về vùng hỗ trợ / EMA20.",
+            "badge-bull",
+        )
+    elif total_score >= 2:
+        overall_text, overall_sub, overall_badge = (
+            "NGHIÊNG TĂNG / HỒI PHỤC",
+            "Có thể canh Buy ngắn hạn, chú ý chốt lời gần vùng kháng cự.",
+            "badge-bull",
+        )
+    elif total_score <= -6:
+        overall_text, overall_sub, overall_badge = (
+            "XU HƯỚNG GIẢM CHỦ ĐẠO",
+            "Ưu tiên canh Sell khi giá hồi lên kháng cự / EMA20.",
+            "badge-bear",
+        )
+    elif total_score <= -2:
+        overall_text, overall_sub, overall_badge = (
+            "NGHIÊNG GIẢM / SUY YẾU",
+            "Thận trọng với các lệnh Buy bắt đáy khi chưa có xác nhận.",
+            "badge-bear",
+        )
+    else:
+        overall_text, overall_sub, overall_badge = (
+            "SIDEWAY / TÍCH LŨY BIÊN ĐỘ",
+            "Giao dịch trong biên Hỗ trợ - Kháng cự, giảm khối lượng lot.",
+            "badge-neutral",
+        )
+
+    color_delta = "#34d399" if change_usd >= 0 else "#f87171"
+    sign = "+" if change_usd >= 0 else ""
+
+    st.markdown(
+        f"""
+        <div class="gold-card">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span class="small-muted">GIÁ VÀNG THAM CHIẾU (USD/OZ)</span>
+                <span class="{overall_badge}">Điểm xu hướng: {total_score}/20</span>
+            </div>
+            <div style="font-size:2.05rem; font-weight:800; margin:6px 0; color:#fbbf24;">
+                ${res_d1['price']:,.2f}
+                <span style="font-size:0.98rem; color:{color_delta}; font-weight:600;">
+                    ({sign}{change_usd:.2f} | {sign}{change_pct:.2f}%)
+                </span>
+            </div>
+            <div style="font-weight:700; font-size:1.0rem; margin-bottom:4px;">{overall_text}</div>
+            <div class="small-muted">{overall_sub}</div>
+            <hr style="border-color:#2a3756; margin:12px 0;">
+            <div style="display:flex; justify-content:space-between; font-size:0.88rem;">
+                <div>🟢 Hỗ trợ D1: <b>${res_d1['support']:,.2f}</b></div>
+                <div>🔴 Kháng cự D1: <b>${res_d1['resistance']:,.2f}</b></div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+tab_trend, tab_candle, tab_news, tab_alert = st.tabs(
+    ["📊 Xu hướng", "🕯️ Phân tích nến", "📰 Tin & Dự báo", "🔔 Cảnh báo giá"]
+)
+
+with tab_trend:
+    for item in [res_d1, res_h4, res_h1]:
+        if not item:
+            continue
+        st.markdown(
+            f"""
+            <div class="gold-card" style="padding:13px;">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <b style="font-size:1rem;">Khung {item['tf']}</b>
+                    <span class="{item['badge']}">{item['bias']}</span>
+                </div>
+                <div style="margin-top:8px; font-size:0.86rem; color:#cbd5e1;">
+                    RSI(14): <b>{item['rsi']:.1f}</b> &nbsp;|&nbsp;
+                    ADX(14): <b>{item['adx']:.1f}</b> ({'Sóng rõ' if item['adx'] >= 25 else 'Đi ngang'})
+                </div>
+                <div class="small-muted" style="margin-top:4px;">
+                    EMA20: ${item['ema20']:,.1f} • EMA50: ${item['ema50']:,.1f} • EMA200: ${item['ema200']:,.1f}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+with tab_candle:
+    tf_choice = st.selectbox(
+        "Chọn khung thời gian phân tích nến",
+        options=["H1 (1 Giờ)", "H4 (4 Giờ)", "D1 (Ngày)"],
+        index=0,
+    )
+    selected_res = (
+        res_h1 if tf_choice == "H1 (1 Giờ)"
+        else res_h4 if tf_choice == "H4 (4 Giờ)"
+        else res_d1
+    )
+
+    if selected_res and not selected_res["df"].empty:
+        c_df = selected_res["df"]
+        last_c = c_df.iloc[-1]
+        c_open, c_high, c_low, c_close = (
+            float(last_c["Open"]),
+            float(last_c["High"]),
+            float(last_c["Low"]),
+            float(last_c["Close"]),
+        )
+        c_range = max(c_high - c_low, 0.01)
+        c_body = abs(c_close - c_open)
+        c_type = "Nến Xanh (Tăng)" if c_close >= c_open else "Nến Đỏ (Giảm)"
+
+        fig_candle = build_candlestick_figure(c_df, f"Biểu đồ nến XAUUSD — {tf_choice}", bars=70)
+        st.plotly_chart(fig_candle, use_container_width=True)
+
+        st.markdown(
+            f"""
+            <div class="gold-card" style="padding:13px;">
+                <div style="font-weight:700; margin-bottom:6px;">Cấu trúc nến gần nhất ({c_type})</div>
+                <div style="font-size:0.86rem; color:#cbd5e1;">
+                    Open: <b>${c_open:,.2f}</b> • High: <b>${c_high:,.2f}</b> • Low: <b>${c_low:,.2f}</b> • Close: <b>${c_close:,.2f}</b>
+                </div>
+                <div class="small-muted" style="margin-top:6px;">
+                    Biên độ nến: <b>${c_range:.2f}</b> | Thân nến chiếm <b>{(c_body / c_range) * 100:.0f}%</b> biên độ |
+                    Vùng 20 nến: Hỗ trợ <b>${selected_res['support']:,.2f}</b> – Kháng cự <b>${selected_res['resistance']:,.2f}</b>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        patterns = analyze_candlestick_patterns(c_df, max_signals=5)
+        st.markdown("#### Mẫu hình nến Nhật gần đây")
+        if not patterns:
+            st.info("Chưa phát hiện mẫu hình nến đảo chiều/lưỡng lự rõ nét trong các nến gần nhất.")
+        else:
+            for p in patterns:
+                st.markdown(
+                    f"""
+                    <div class="candle-box">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <b>{p['name']}</b>
+                            <span class="{p['badge']}">{p['direction']}</span>
+                        </div>
+                        <div class="small-muted" style="margin-top:3px;">Thời điểm: {p['time']}</div>
+                        <div style="font-size:0.85rem; color:#e2e8f0; margin-top:6px;">{p['note']}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+    else:
+        st.warning("Chưa tải được dữ liệu nến cho khung thời gian này.")
+
+with tab_news:
+    events = fetch_gold_news()
+    if not events:
+        st.info("Hiện chưa có tin USD trọng yếu nào trong lịch sắp tới.")
+    else:
+        for ev in events[:12]:
+            vn_ev_time = ev["time_utc"].astimezone(VN_TZ)
+            mins_diff = (ev["time_utc"] - datetime.now(timezone.utc)).total_seconds() / 60
+            countdown = (
+                f"⏳ Còn {int(mins_diff // 60)}g {int(mins_diff % 60)}p"
+                if mins_diff > 0
+                else "✅ Đã công bố"
+            )
+            st.markdown(
+                f"""
+                <div class="news-item">
+                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; color:#fbbf24;">
+                        <span><b>{vn_ev_time.strftime('%d/%m • %H:%M')}</b> (VN)</span>
+                        <span>{countdown}</span>
+                    </div>
+                    <div style="font-weight:700; font-size:0.96rem; margin:4px 0;">
+                        [{ev['impact']}] {ev['title']}
+                    </div>
+                    <div class="small-muted">
+                        Forecast: <b>{ev['forecast'] or '-'}</b> &nbsp;|&nbsp;
+                        Previous: <b>{ev['previous'] or '-'}</b> &nbsp;|&nbsp;
+                        Actual: <b>{ev['actual'] or 'Chờ'}</b>
+                    </div>
+                    <div style="margin-top:6px; font-size:0.85rem; color:#e2e8f0;">
+                        <b>Kịch bản ({ev['tag']}):</b> {ev['desc']}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+with tab_alert:
+    st.markdown("#### Kiểm tra mốc giá mục tiêu trên Exness")
+    st.caption("Nhập các mốc kháng cự / hỗ trợ bạn đang theo dõi để kiểm tra trạng thái chạm vùng giá:")
+
+    default_above = round(res_d1["resistance"], 1) if res_d1 else 3800.0
+    default_below = round(res_d1["support"], 1) if res_d1 else 3630.0
+
+    target_up = st.number_input("Mốc cảnh báo TĂNG vượt trên ($)", value=float(default_above), step=5.0)
+    target_down = st.number_input("Mốc cảnh báo GIẢM thủng dưới ($)", value=float(default_below), step=5.0)
+
+    if res_d1:
+        curr = res_d1["price"]
+        if curr >= target_up:
+            st.error(f"🚨 GIÁ ĐÃ VƯỢT MỐC TRÊN ${target_up:,.2f} (Hiện tại: ${curr:,.2f}) — Kiểm tra spread trên Exness trước khi vào lệnh!")
+        elif curr <= target_down:
+            st.error(f"🚨 GIÁ ĐÃ THỦNG MỐC DƯỚI ${target_down:,.2f} (Hiện tại: ${curr:,.2f}) — Cảnh giác áp lực bán mạnh!")
+        else:
+            st.success(
+                f"✅ Giá (${curr:,.2f}) đang nằm trong vùng an toàn giữa ${target_down:,.2f} và ${target_up:,.2f}."
+            )
