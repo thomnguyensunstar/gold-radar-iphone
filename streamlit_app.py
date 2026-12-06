@@ -383,17 +383,3 @@ def fetch_gold_news() -> list[dict]:
             resp = requests.get(url, timeout=10)
             if resp.status_code != 200:
                 continue
-            for item in resp.json():
-                if item.get("country") != "USD":
-                    continue
-                impact = item.get("impact", "")
-                title = item.get("title", "")
-                date_str = item.get("date", "")
-
-                is_high = impact == "High"
-                is_key = any(k.lower() in title.lower() for k in GOLD_KEY_KEYWORDS)
-                if not (is_high or is_key):
-                    continue
-
-                try:
-                    ev_time = datetime.fromisoformat(date_str)
